@@ -1,0 +1,3 @@
+# Not Markdown
+
+This file has a .txt name, so folder listings skip it.

@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "md-render"
+version = "0.1.0"
+description = "Render Markdown in the terminal, the whole file or only the parts you ask for."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+authors = [{ name = "Gurasees Singh Dhanoa" }]
+classifiers = [
+    "Environment :: Console",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Text Processing :: Markup :: Markdown",
+]
+
+[project.urls]
+Homepage = "https://github.com/GuraseesWasNotAvailable/md-render"
+Issues = "https://github.com/GuraseesWasNotAvailable/md-render/issues"
+
+[project.scripts]
+md-render = "md_render:main"
+
+[tool.setuptools]
+py-modules = ["md_render"]

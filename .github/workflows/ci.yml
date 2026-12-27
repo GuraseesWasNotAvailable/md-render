@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        include:
+          # Python 3.9 builds are certain on Ubuntu 22.04.
+          - os: ubuntu-22.04
+            python-version: '3.9'
+          # The Mac's own /usr/bin/python3 (3.9.6), the Python most Mac users run md-render with.
+          - os: macos-latest
+            python-version: system
+          - os: windows-latest
+            python-version: '3.13'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        if: matrix.python-version != 'system'
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Unit tests
+        shell: bash
+        env:
+          PY: ${{ matrix.python-version == 'system' && '/usr/bin/python3' || 'python' }}
+        run: |
+          "$PY" --version
+          # -X utf8 keeps the test runner's own report readable on Windows; md-render runs without it.
+          "$PY" -X utf8 -m unittest discover -s tests -v
+
+  package:
+    name: package install
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install with pip
+        run: python -m pip install .
+      - name: md-render --help
+        run: md-render --help
+      - name: Render a real file
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          md-render "$GITHUB_WORKSPACE/README.md" -P --color=never > render.txt
+          test -s render.txt
+          head -n 20 render.txt
+          printf '# Hello\n\n## Part\n\nSome *text* here.\n' | md-render - -s Part -P --color=never > part.txt
+          cat part.txt
+          grep -q 'Some text here' part.txt
+
+  tmux:
+    name: tmux pane test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install tmux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tmux
+          tmux -V
+      - name: tmux pane test
+        env:
+          TERM: xterm-256color
+          # Fail, rather than skip, when the tests cannot reach tmux.
+          MD_RENDER_REQUIRE_TMUX: "1"
+        run: python -m unittest tests.test_pane_tmux -v
