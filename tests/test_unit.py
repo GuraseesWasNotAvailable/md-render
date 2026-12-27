@@ -2,6 +2,7 @@
 pane helpers, with tmux and rex replaced by stand-ins so that nothing runs or opens."""
 import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -64,6 +65,143 @@ class TextWidthTest(unittest.TestCase):
 
     def test_emoji_presentation_selector_widens(self):
         self.check("\u2764\ufe0f", 2)  # heavy black heart, emoji style
+
+
+class VisibleTest(unittest.TestCase):
+    """visible(text) shows each control character but tab and newline as a symbol one column wide."""
+
+    CONTROLS = [c for c in range(0xA0) if (c < 0x20 and c not in (0x09, 0x0A)) or c >= 0x7F]
+
+    def test_c0_controls_become_their_control_pictures(self):
+        for c in self.CONTROLS:
+            if c < 0x20:
+                with self.subTest(code=hex(c)):
+                    self.assertEqual(md.visible(chr(c)), chr(0x2400 + c))
+        self.assertEqual(md.visible("\x1b]0;title\x07"), "\u241b]0;title\u2407")
+
+    def test_del_and_c1_controls(self):
+        self.assertEqual(md.visible("\x7f"), "\u2421")
+        for c in range(0x80, 0xA0):
+            with self.subTest(code=hex(c)):
+                self.assertEqual(md.visible(chr(c)), "\ufffd")
+
+    def test_other_text_stays(self):
+        for text in ("", "plain", "tab\there\nnext line", "é 中 \U0001F680 \u00a0 \u2028 \u241b \ufffd"):
+            with self.subTest(text=text):
+                self.assertEqual(md.visible(text), text)
+
+    def test_every_symbol_is_one_column(self):
+        shown = md.visible("".join(chr(c) for c in self.CONTROLS))
+        self.assertEqual(len(shown), len(self.CONTROLS))
+        for ch in shown:
+            self.assertEqual(md.char_width(ch), 1, hex(ord(ch)))
+        self.assertEqual(md.text_width(shown), len(self.CONTROLS))
+
+    def test_twice_is_once(self):
+        text = "a\x1b[2Jb\x9bc\x7fd\x00"
+        self.assertEqual(md.visible(md.visible(text)), md.visible(text))
+
+    def test_lone_surrogates_become_the_replacement_character(self):
+        # A byte that is not UTF-8, in a file name or an argument, reaches Python as a lone
+        # surrogate: 0x9B, the 8-bit CSI, as U+DC9B. Written out, it would go out raw or stop md-render.
+        self.assertEqual(md.visible("t\udc9b[2J\udcff"), "t\ufffd[2J\ufffd")
+        self.assertEqual(md.visible("\ud800\udbff\udc00\udfff"), "\ufffd" * 4)
+
+    def test_names_show_tab_and_newline_too(self):
+        # A name is shown on one line, so a newline in a file name cannot add a line to a listing.
+        self.assertEqual(md.visible_name("x.md\nREADME.md\tz.md"), "x.md\u240aREADME.md\u2409z.md")
+        for text in ("a\x1b]0;t\x07\x9b\x7f\udc9b", "", "plain é 中 \U0001F680.md"):
+            with self.subTest(text=text):
+                self.assertEqual(md.visible_name(text), md.visible(text))
+        for ch in md.visible_name("\t\n"):
+            self.assertEqual(md.char_width(ch), 1, hex(ord(ch)))
+        self.assertEqual(md.visible_name(md.visible_name("a\tb\n\x1b")), md.visible_name("a\tb\n\x1b"))
+
+
+class NotUtf8NameTest(unittest.TestCase):
+    """A file name that is not UTF-8, as Python holds it: 0x9B, the 8-bit CSI, as U+DC9B. macOS
+    refuses such names, so nothing here makes one."""
+
+    def test_json_names_the_file_exactly_in_escapes(self):
+        path = os.path.join(os.sep + "notes", "plan\udc9b.md")  # never opened
+        text = md.toc_output(md.Doc(path, "# A\n\nb\n", "plan\udc9b.md"), md.Painter(False, False), True)
+        self.assertFalse(any(0xD800 <= ord(c) < 0xE000 for c in text), ascii(text))
+        self.assertIn("plan\\udc9b.md", text)
+        self.assertEqual(json.loads(text)["file"], path)
+
+    @unittest.skipIf(os.name == "nt", "Windows names are UTF-16, which has no such bytes")
+    def test_folder_listing_shows_the_replacement_character(self):
+        out = io.StringIO()
+        with mock.patch.object(md.os, "listdir", return_value=["notes\udc9b2J.md"]), \
+                mock.patch.object(md.os.path, "getmtime", return_value=0), contextlib.redirect_stdout(out):
+            self.assertEqual(md.list_markdown(os.sep + "nowhere", md.Painter(False, False)), 0)
+        self.assertEqual(out.getvalue(), "notes\ufffd2J.md  \n")
+
+
+class TTY(io.StringIO):
+    def isatty(self):
+        return True
+
+
+class RemovedFolderTest(unittest.TestCase):
+    """md-render in a working folder that has been removed, which os.getcwd reports by raising."""
+
+    def run_md(self, argv, listing=None):
+        out, err = io.StringIO(), io.StringIO()
+        gone = FileNotFoundError(2, "No such file or directory")
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(md.os, "getcwd", side_effect=gone))
+            stack.enter_context(mock.patch.object(md.sys, "stdin", TTY()))  # typed at a prompt
+            if listing is not None:
+                stack.enter_context(mock.patch.object(md.os, "listdir", return_value=listing))
+            stack.enter_context(contextlib.redirect_stdout(out))
+            stack.enter_context(contextlib.redirect_stderr(err))
+            code = md.run(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_no_file_says_the_folder_cannot_be_read(self):
+        code, out, err = self.run_md([])
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("cannot read the folder you are in (No such file or directory)", err)
+
+    def test_dot_says_the_folder_cannot_be_read(self):
+        # "." is the removed folder too. Listing it would find no file, and "No Markdown files in
+        # .." would read as the parent folder, so it gets the message above.
+        code, out, err = self.run_md(["."], listing=[])
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("cannot read the folder you are in (No such file or directory)", err)
+
+    def test_another_folder_is_still_listed(self):
+        # A guard: this passed before the fix as well. Only "." is the removed folder itself, and a
+        # folder such as ../notes may still be there.
+        out = io.StringIO()
+        with mock.patch.object(md.os, "getcwd", side_effect=FileNotFoundError(2, "No such file or directory")), \
+                mock.patch.object(md.os, "listdir", return_value=["a.md"]), \
+                mock.patch.object(md.os.path, "getmtime", return_value=0), contextlib.redirect_stdout(out):
+            folder = os.path.join(os.pardir, "md-render-test-nowhere")
+            self.assertEqual(md.list_markdown(folder, md.Painter(False, False)), 0)
+        self.assertEqual(out.getvalue(), "a.md  \n")
+
+
+class ViewerPromptTest(unittest.TestCase):
+    """The search prompt of the pane's viewer, fed one key at a time."""
+
+    def prompt(self, keys):
+        viewer = object.__new__(md.Viewer)  # no terminal: only what prompt() reads
+        viewer.resized, viewer.rows = False, 24
+        viewer.write = lambda s: None
+        keys = iter(keys)
+        viewer.next_key = lambda timeout: next(keys)
+        return viewer.prompt()
+
+    def test_typed_search_leaves_out_c1_controls(self):
+        # Pasted text can hold a C1 control, which arrives as one character like any other.
+        self.assertEqual(self.prompt(["a", "\x9b", "b", "\x85", "\x80", "\u00e9", "\r"]), "ab\u00e9")
+
+    def test_backspace_and_escape_still_work(self):
+        # A guard: this passed before the fix as well.
+        self.assertEqual(self.prompt(["a", "b", "\x7f", "c", "\x08", "d", "\r"]), "ad")
+        self.assertIsNone(self.prompt(["a", "\x1b"]))
 
 
 class ParseRangeTest(unittest.TestCase):
@@ -187,6 +325,77 @@ class PaneHelpersTest(unittest.TestCase):
         shown = "~" + plan[len(home):] if plan.startswith(home + os.sep) else plan
         with mock.patch.object(md.os, "getcwd", side_effect=FileNotFoundError(2, "No such file or directory")):
             self.assertEqual(md.pretty_path(plan), shown)
+
+    @unittest.skipIf(os.name == "nt", "Windows has no panes")
+    def test_rex_label_shows_control_characters_as_symbols(self):
+        path = os.path.join(support.FIXTURES, "notes\x1b]0;pwned\x07.md")  # never opened here
+        args = md.build_parser().parse_args([path, "--pane"])
+        doc = md.Doc(path, "# Notes\n", md.pretty_path(path))
+        calls = []
+
+        def answer(cmd, timeout=20):
+            calls.append(cmd)
+            return '{"block_ids": ["blk-2"]}' if cmd[0] == "split" else '{"columns": 200}'
+
+        nowhere = os.path.join(os.devnull, "cache")  # cannot be made, so no pane record is written
+        with mock.patch.object(md, "pane_backend", return_value=("rex", "blk-1")), \
+                mock.patch.object(md, "rex", side_effect=answer), mock.patch.object(md, "CACHE", nowhere), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(md.open_pane(args, [(doc, None, None)], None), ("blk-2", "right"))
+        split = next(c for c in calls if c[0] == "split")
+        self.assertEqual(split[split.index("--label") + 1], "md · notes\u241b]0;pwned\u2407.md")
+        self.assertIn(path, split[split.index("--") + 1:])  # the pane opens the file by its real name
+
+    @unittest.skipIf(os.name == "nt", "Windows has no panes")
+    def test_rex_label_is_one_line(self):
+        path = os.path.join(support.FIXTURES, "x.md\nREADME.md\tz.md")  # never opened here
+        args = md.build_parser().parse_args([path, "--pane"])
+        doc = md.Doc(path, "# Notes\n", md.pretty_path(path))
+        calls = []
+
+        def answer(cmd, timeout=20):
+            calls.append(cmd)
+            return '{"block_ids": ["blk-2"]}' if cmd[0] == "split" else '{"columns": 200}'
+
+        nowhere = os.path.join(os.devnull, "cache")  # cannot be made, so no pane record is written
+        with mock.patch.object(md, "pane_backend", return_value=("rex", "blk-1")), \
+                mock.patch.object(md, "rex", side_effect=answer), mock.patch.object(md, "CACHE", nowhere), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(md.open_pane(args, [(doc, None, None)], None), ("blk-2", "right"))
+        split = next(c for c in calls if c[0] == "split")
+        self.assertEqual(split[split.index("--label") + 1], "md · x.md\u240aREADME.md\u2409z.md")
+        self.assertIn(path, split[split.index("--") + 1:])  # the pane opens the file by its real name
+
+    @unittest.skipIf(os.name == "nt", "Windows has no panes")
+    def test_pane_messages_show_control_characters_as_symbols(self):
+        # A --title, which also names piped text in a pane, and a block id as rex reports it.
+        title, block = "notes\x1b]0;pwned\x07.md", "blk\x1b]0;id\x07"
+        calls = []
+
+        def answer(cmd, timeout=20):
+            calls.append(cmd)
+            return json.dumps({"block_ids": [block]}) if cmd[0] == "split" else '{"columns": 200}'
+
+        out, err = io.StringIO(), io.StringIO()
+        nowhere = os.path.join(os.devnull, "cache")  # cannot be made, so no pane record is written
+        with mock.patch.object(md, "pane_backend", return_value=("rex", "blk-1")), \
+                mock.patch.object(md, "rex", side_effect=answer), mock.patch.object(md, "CACHE", nowhere), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = md.run([support.fixture("release-plan.md"), "--pane", "--title", title])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), "md-render: opened blk\u241b]0;id\u2407 on the right (q in it closes it), "
+                                         "showing:\n  notes\u241b]0;pwned\u2407.md\n")
+        split = next(c for c in calls if c[0] == "split")
+        self.assertEqual(split[split.index("--label") + 1], "md · notes\u241b]0;pwned\u2407.md")
+        self.assertIn("could not note pane blk\u241b]0;id\u2407 in", err.getvalue())
+
+    def test_close_message_shows_control_characters_as_symbols(self):
+        out = io.StringIO()
+        with mock.patch.object(md, "pane_backend", return_value=("rex", "blk-1")), \
+                mock.patch.object(md, "close_old_pane", return_value="blk\x1b]0;id\x07"), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(md.run(["--close"]), 0)
+        self.assertEqual(out.getvalue(), "md-render: closed the Markdown pane blk\u241b]0;id\u2407\n")
 
     def test_rex_that_does_not_answer_gives_a_short_error(self):
         with mock.patch.object(md.subprocess, "run", side_effect=subprocess.TimeoutExpired(["rex", "split"], 20)):

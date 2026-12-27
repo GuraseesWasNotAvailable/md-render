@@ -97,6 +97,47 @@ def text_width(s):
     return w
 
 
+# ---------------------------------------------------------------- control characters
+# A file can hold escape sequences that set the window title, write the clipboard or clear the
+# screen. Wherever text from a file, a file name or another program reaches the terminal, each
+# control character but tab and newline shows as a symbol instead. A byte of a file name or an
+# argument that is not UTF-8, such as 0x9B, reaches Python as a lone surrogate, which shows as �
+# too, the way such a byte in a file does.
+
+CONTROL_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
+SYMBOLS = {c: 0x2400 + c for c in range(0x20) if c not in (0x09, 0x0A)}  # the Unicode control pictures
+SYMBOLS[0x7F] = 0x2421
+SYMBOLS.update(dict.fromkeys(range(0x80, 0xA0), 0xFFFD))
+SYMBOLS.update(dict.fromkeys(range(0xD800, 0xE000), 0xFFFD))
+
+
+def visible(text):
+    """text with each C0 control but tab and newline shown as its control picture (ESC as ␛,
+    BEL as ␇), DEL as ␡ and each C1 control or lone surrogate as �. Every symbol is one column
+    wide and means nothing in Markdown, unlike caret notation such as ^[, so text can be parsed
+    after this."""
+    return text.translate(SYMBOLS) if CONTROL_RE.search(text) else text
+
+
+# A name, such as a file name or a --title, is shown on one line, so in it a tab and a newline show
+# as ␉ and ␊ too. A newline in a file name cannot add a line to a folder listing, a pane label or
+# the viewer's status bar.
+NAME_RE = re.compile("[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+NAME_SYMBOLS = dict(SYMBOLS)
+NAME_SYMBOLS.update({0x09: 0x2409, 0x0A: 0x240A})
+
+
+def visible_name(name):
+    """name as visible() shows it, with a tab or a newline in it shown as ␉ or ␊ too."""
+    return name.translate(NAME_SYMBOLS) if NAME_RE.search(name) else name
+
+
+def warn(message):
+    """Print a message on stderr. Messages quote file names, arguments and what other programs
+    said, so they show control characters as symbols too."""
+    sys.stderr.write(visible(message) + "\n")
+
+
 # ---------------------------------------------------------------- styles
 # A run is (text, style). A style is (sgr_codes_tuple, link_url_or_None).
 # The style BREAK marks a hard line break.
@@ -171,8 +212,10 @@ class Painter:
         self.links = links
 
     def paint(self, runs):
+        """The runs as terminal text. Every drawn line comes through here, so control characters
+        are shown as symbols once more, after the parts that measure text have done so."""
         if not self.color:
-            return "".join(t for t, s in runs if s != BREAK)
+            return visible("".join(t for t, s in runs if s != BREAK))
         out = []
         cur = None
         buf = []
@@ -189,10 +232,11 @@ class Painter:
         return "".join(out)
 
     def _seg(self, text, style):
+        text = visible(text)
         codes, link = style
         pre = post = ""
         if link and self.links:
-            safe = "".join(c for c in link if 32 <= ord(c) != 0x7F)
+            safe = "".join(c for c in link if 32 <= ord(c) < 0x7F or ord(c) >= 0xA0)  # no C0, DEL or C1
             pre = "\x1b]8;;" + safe + "\x1b\\"
             post = "\x1b]8;;\x1b\\"
         if codes:
@@ -471,13 +515,19 @@ def parse_attrs(s):
     return out
 
 
+def unescape(text):
+    """HTML entities decoded. Some decode to control characters (&#13; to CR, &#x9d; to the C1
+    control that starts a terminal command), so those are shown as symbols too."""
+    return visible(htmllib.unescape(text))
+
+
 def parse_inline(s, refs):
     nodes = []
     buf = []
 
     def flush():
         if buf:
-            nodes.append(("text", htmllib.unescape("".join(buf))))
+            nodes.append(("text", unescape("".join(buf))))
             buf.clear()
 
     i = 0
@@ -560,7 +610,7 @@ def parse_inline(s, refs):
                         if tag == "a":
                             nodes.append(("link", parse_inline(inner, refs), href))
                         else:
-                            nodes.append(("code", htmllib.unescape(inner)))
+                            nodes.append(("code", unescape(inner)))
                         i = close.end()
                         continue
                 i = m.end()
@@ -1541,15 +1591,17 @@ STOPWORDS = set("a an the of to in on for and or is are was were be it this that
 
 class Doc:
     def __init__(self, path, text, label):
-        self.path = path
-        self.label = label
+        self.path = path  # for opening the file, exactly as it is
+        self.label = visible_name(label)  # for showing it on one line; a file name can hold control characters too
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         if text.startswith("\ufeff"):
             text = text[1:]
         self.source = text.split("\n")  # the lines as written, tabs and all, for --raw
         if self.source and self.source[-1] == "":
             self.source.pop()
-        self.lines = [ln.expandtabs(4) for ln in self.source]
+        # What everything else reads. Control characters are symbols here, so they are parsed,
+        # measured and drawn as the one column each takes on screen.
+        self.lines = [visible(ln.expandtabs(4)) for ln in self.source]
         self._scan()
 
     def _scan(self):
@@ -1674,7 +1726,7 @@ class Doc:
         return best["path"] if best else []
 
     def find_sections(self, query):
-        q = query.strip()
+        q = visible(query).strip()  # titles show control characters as symbols, so a copied heading still matches
         secs = self.sections
         m = re.match(r"^(?:§\s*)?(\d+(?:\.\d+)*)[.)]?$", q)
         if m:
@@ -1703,7 +1755,7 @@ class Doc:
 
     def suggestions(self, query):
         titles = [s["title"] for s in self.sections]
-        return difflib.get_close_matches(query, titles, n=5, cutoff=0.35)
+        return difflib.get_close_matches(visible(query), titles, n=5, cutoff=0.35)
 
     def units(self):
         """(start, end, crumbs, title, container): each heading with its own text, and any text
@@ -1776,6 +1828,7 @@ class Doc:
 
 
 def query_terms(q):
+    q = visible(q)  # the lines hold symbols for control characters, so the words to find do too
     phrases = [p.lower() for p in re.findall(r'"([^"]+)"', q)]
     rest = re.sub(r'"[^"]+"', " ", q).lower()
     words = [w for w in re.findall(r"[\w][\w'\-./]*", rest) if w not in STOPWORDS and len(w) > 1]
@@ -1825,17 +1878,18 @@ def split_target(arg):
 
 
 def pretty_path(path):
-    ap = os.path.abspath(path)
+    """path for showing, from this folder or from ~ when it is in one of them. Never for opening."""
     try:
         cwd = os.getcwd()
-    except OSError:  # the working folder has been removed
+    except OSError:  # the working folder has been removed, so a relative path stays as given
         cwd = None
+    ap = os.path.abspath(path) if cwd or os.path.isabs(path) else path
     if cwd and ap.startswith(cwd + os.sep):
-        return os.path.relpath(ap, cwd)
+        return visible_name(os.path.relpath(ap, cwd))
     home = os.path.expanduser("~")
     if ap.startswith(home + os.sep):
-        return "~" + ap[len(home):]
-    return ap
+        return visible_name("~" + ap[len(home):])
+    return visible_name(ap)
 
 
 def clip(text, width):
@@ -1962,10 +2016,18 @@ def write_out(text):
 
 
 def list_markdown(folder, painter):
+    """List the Markdown files in folder, or in the working folder when folder is None."""
+    if folder is None or os.path.normpath(folder) == os.curdir:
+        try:
+            here = os.getcwd()
+        except OSError as e:  # the working folder has been removed
+            warn("%s: cannot read the folder you are in (%s); name a Markdown file" % (PROG, e.strerror or e))
+            return 1
+        folder = here if folder is None else folder
     try:
         names = [f for f in os.listdir(folder) if f.lower().endswith((".md", ".markdown", ".mdx"))]
     except OSError as e:
-        sys.stderr.write("%s: %s\n" % (PROG, e))
+        warn("%s: %s" % (PROG, e))
         return 1
     paths = sorted((os.path.join(folder, f) for f in names), key=lambda p: -os.path.getmtime(p))
     if not paths:
@@ -1979,13 +2041,13 @@ def list_markdown(folder, painter):
                     ln = fh.readline()
                     if not ln:
                         break
-                    m = ATX_RE.match(ln.rstrip("\n"))
+                    m = ATX_RE.match(visible(ln.rstrip("\n")))  # read as Doc reads its lines
                     if m and m.group(2):
                         title = plain_inline(m.group(2))
                         break
         except OSError:
             pass
-        print(painter.paint([(os.path.basename(p), S("bold")), ("  " + title, S("dim"))]))
+        print(painter.paint([(visible_name(os.path.basename(p)), S("bold")), ("  " + title, S("dim"))]))
     if len(paths) > 60:
         print("... and %d more" % (len(paths) - 60))
     return 0
@@ -2039,7 +2101,7 @@ def toc_runs(doc, width=None):
 
 def toc_output(doc, painter, as_json):
     if as_json:
-        return json.dumps({
+        text = json.dumps({
             "file": doc.path, "lines": len(doc.lines),
             "title": doc.title_sec["title"] if doc.title_sec else None,
             "numbered_by": "document" if doc.self_numbered else "md-render",
@@ -2047,6 +2109,10 @@ def toc_output(doc, painter, as_json):
                           "path": " › ".join(s["path"]),
                           "start": s["start"] + 1, "end": s["end_trim"]} for s in doc.sections],
         }, ensure_ascii=False)
+        # JSON escapes C0 controls itself but leaves DEL, C1 controls and lone surrogates (bytes
+        # that are not UTF-8), which a file name can hold, as they are. Escaped too, "file" still
+        # names the file exactly.
+        return re.sub("[\x7f-\x9f\ud800-\udfff]", lambda m: "\\u%04x" % ord(m.group()), text)
     width = terminal_size()[0] - 1 if sys.stdout.isatty() else None
     return "\n".join(painter.paint(r) for r in toc_runs(doc, width))
 
@@ -2213,7 +2279,7 @@ class Viewer:
                 return None
             if k in ("\x7f", "\x08"):
                 typed = typed[:-1]
-            elif len(k) == 1 and k >= " ":
+            elif len(k) == 1 and k >= " " and not CONTROL_RE.match(k):  # a pasted C1 control is not text
                 typed += k
 
     def matches(self):
@@ -2528,11 +2594,11 @@ def rex_open(anchor, direction, ratio, label, no_focus, cmd):
     try:
         res = json.loads(rex(split + ["--"] + cmd))
     except Exception as e:
-        sys.stderr.write("%s: could not open a Rex pane (%s); showing it here instead\n" % (PROG, e))
+        warn("%s: could not open a Rex pane (%s); showing it here instead" % (PROG, e))
         return None
     ids = res.get("block_ids") if isinstance(res, dict) else None
     if not (isinstance(ids, list) and ids and isinstance(ids[0], str) and ids[0]):
-        sys.stderr.write("%s: rex did not report the new pane's id; showing it here instead\n" % PROG)
+        warn("%s: rex did not report the new pane's id; showing it here instead" % PROG)
         return None
     return ids[0]
 
@@ -2547,12 +2613,12 @@ def tmux_open(anchor, direction, ratio, no_focus, cmd):
         except RuntimeError:  # tmux before 3.1 takes the size only as -p PCT
             out = tmux(tmux_split_argv(anchor, direction, ratio, cwd, no_focus, command, old_size=True))
     except Exception as e:
-        sys.stderr.write("%s: could not open a tmux pane (%s); showing it here instead\n" % (PROG, e))
+        warn("%s: could not open a tmux pane (%s); showing it here instead" % (PROG, e))
         return None
     # -P -F prints the id on a line of its own; anything else on stdout is not the id.
     pane = next((ln.strip() for ln in out.splitlines() if TMUX_PANE_ID_RE.fullmatch(ln.strip())), None)
     if not pane:
-        sys.stderr.write("%s: tmux did not print the new pane's id; showing it here instead\n" % PROG)
+        warn("%s: tmux did not print the new pane's id; showing it here instead" % PROG)
         return None
     return pane
 
@@ -2588,7 +2654,7 @@ def open_pane(args, docs, stdin_text):
     note on stderr, and then the caller prints the parts in place."""
     backend, anchor = pane_backend()
     if not backend:
-        sys.stderr.write("%s: --pane needs tmux or Rex; showing it here instead\n" % PROG)
+        warn("%s: --pane needs tmux or Rex; showing it here instead" % PROG)
         return None
     key = pane_key(backend, anchor)
     cached = make_cache()
@@ -2597,8 +2663,8 @@ def open_pane(args, docs, stdin_text):
         if doc.path == "-":  # the pane reads piped text from a copy, one per anchor pane
             base = pane_state_file(key) + ".md"
             if not (cached and save_private(base, stdin_text or "")):
-                sys.stderr.write("%s: could not save standard input for the pane in %s; showing it here instead\n"
-                                 % (PROG, CACHE))
+                warn("%s: could not save standard input for the pane in %s; showing it here instead"
+                     % (PROG, CACHE))
                 return None
             args.title = args.title or "stdin"
         else:
@@ -2623,17 +2689,24 @@ def open_pane(args, docs, stdin_text):
         with open(pane_state_file(key), "w") as fh:
             fh.write(pane)
     except OSError:
-        sys.stderr.write("%s: could not note pane %s in %s, so --close and the next --pane will not find it\n"
-                         % (PROG, pane, CACHE))
+        warn("%s: could not note pane %s in %s, so --close and the next --pane will not find it"
+             % (PROG, pane, CACHE))
     return pane, direction
 
 
 # ---------------------------------------------------------------- main
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # "unrecognized arguments: ..." quotes the command line as typed. Only the message is
+        # changed, so the usage line above it keeps any color argparse gives it.
+        super().error(visible(message))
+
+
 def build_parser():
     # The examples block of the module docstring: from "Examples:" to the first blank line.
     examples = (__doc__ or "").partition("Examples:")[2].split("\n\n", 1)[0].rstrip()
-    ap = argparse.ArgumentParser(
+    ap = Parser(
         prog=PROG, formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Render Markdown in the terminal: a whole file, or only the parts you ask for.",
         epilog="examples:" + examples if examples else None)
@@ -2691,7 +2764,8 @@ def run(argv):
     if args.close:
         backend, anchor = pane_backend()
         closed = close_old_pane(anchor) if backend else None
-        print("%s: closed the Markdown pane %s" % (PROG, closed) if closed else "%s: no Markdown pane is open" % PROG)
+        print("%s: closed the Markdown pane %s" % (PROG, visible(closed)) if closed
+              else "%s: no Markdown pane is open" % PROG)
         return 0
     tty = sys.stdout.isatty()
     color = args.color == "always" or (args.color == "auto" and tty and not os.environ.get("NO_COLOR")
@@ -2703,9 +2777,9 @@ def run(argv):
     if not args.files:
         if sys.stdin.isatty():
             if args.section or args.lines or args.query or args.toc or args.pane or args.raw:
-                sys.stderr.write("%s: name a Markdown file, for example: %s notes.md -s Results\n" % (PROG, PROG))
+                warn("%s: name a Markdown file, for example: %s notes.md -s Results" % (PROG, PROG))
                 return 2
-            return list_markdown(os.getcwd(), painter)
+            return list_markdown(None, painter)
         args.files = ["-"]
 
     stdin_text = None
@@ -2736,7 +2810,7 @@ def run(argv):
         for doc, _, _ in docs:
             print(toc_output(doc, painter, args.json))
         for e in errors:
-            sys.stderr.write(e + "\n")
+            warn(e)
         return 1 if errors and not docs else 0
 
     terms = query_terms(args.query) if args.query else []
@@ -2781,7 +2855,7 @@ def run(argv):
             errors.append("%s: -q %r has no words to look for" % (PROG, args.query))
 
     for e in errors:
-        sys.stderr.write(e + "\n")
+        warn(e)
     if not parts and not args.toc:
         return 2 if errors else 0
     if not docs:  # --toc, but no file could be read: no outline to show, here or in a pane
@@ -2792,7 +2866,7 @@ def run(argv):
         if opened:
             pane, direction = opened
             where = {"right": "on the right", "left": "on the left", "below": "below", "above": "above"}[direction]
-            print("%s: opened %s %s (q in it closes it), showing:" % (PROG, pane, where))
+            print("%s: opened %s %s (q in it closes it), showing:" % (PROG, visible(pane), where))
             if args.toc and not parts:
                 print("  outline of " + ", ".join(d.label for d, _, _ in docs))
             for doc, a, b, crumbs, whole in parts:
@@ -2800,7 +2874,9 @@ def run(argv):
             return 0
 
     if args.raw and not args.in_pane:
-        write_out("\n\n".join("\n".join(doc.source[a:b]).rstrip("\n") for doc, a, b, _, _ in parts) + "\n")
+        text = "\n\n".join("\n".join(doc.source[a:b]).rstrip("\n") for doc, a, b, _, _ in parts) + "\n"
+        # Into a pipe or a file every character is kept, so --raw > part.md copies it exactly.
+        write_out(visible(text) if tty else text)
         return 0
 
     title = os.path.basename(parts[0][0].label) if parts else "outline"
@@ -2825,7 +2901,7 @@ def run(argv):
 
 
 def make_hl(words, search=None):
-    pats = sorted({re.escape(wd) for wd in words if wd.strip()}, key=len, reverse=True)
+    pats = sorted({re.escape(visible(wd)) for wd in words if wd.strip()}, key=len, reverse=True)
     alts = []
     if pats:
         alts.append(r"(?<!\w)(?:" + "|".join(pats) + ")")
@@ -2864,7 +2940,7 @@ def compose(docs, parts, args, painter, cols, hl, show_urls):
             emit([], (pi, -1))
         if args.raw:  # the source as written: the terminal shows each tab, so chop counts its columns
             for k, src in enumerate(doc.source[a:b]):
-                runs = [(src, S("codetext"))] if src else []
+                runs = [(visible(src), S("codetext"))] if src else []
                 if hl is not None:
                     runs = highlight(runs, hl)
                 for chunk in chop(runs, wide, margin) if runs else [[]]:
@@ -2910,12 +2986,12 @@ def main():
             raise
         code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
     except RecursionError:
-        sys.stderr.write("%s: the Markdown nests too deeply to render (try --raw)\n" % PROG)
+        warn("%s: the Markdown nests too deeply to render (try --raw)" % PROG)
         code = 1
     except Exception as e:  # in a pane, keep the error on screen long enough to read
         if not in_pane:
             raise
-        sys.stderr.write("%s: %s: %s\n" % (PROG, type(e).__name__, e))
+        warn("%s: %s: %s" % (PROG, type(e).__name__, e))
         code = 1
     if in_pane and code not in (0, 130):
         try:

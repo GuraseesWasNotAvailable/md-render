@@ -114,6 +114,7 @@ After you write or update a Markdown report, plan or notes file for me to read, 
 - HTML, turned into text. Comments are hidden, while links, images, line breaks and `<details>` summaries carry over
 - Images as `[image: alt text]`, footnote references and horizontal rules
 - Wide characters, so CJK text and emoji line up in tables
+- Control characters as symbols, such as ␛ for the escape character, so a file cannot send commands to your terminal. `--raw` into a pipe or a file keeps them as written
 
 ## Options
 
